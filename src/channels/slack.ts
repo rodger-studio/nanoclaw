@@ -4,23 +4,10 @@ import path from 'path';
 import { App, LogLevel } from '@slack/bolt';
 import type { GenericMessageEvent, BotMessageEvent } from '@slack/types';
 
-import {
-  ASSISTANT_NAME,
-  TRIGGER_PATTERN,
-  USER_REPORTS_CHANNEL_ID,
-} from '../config.js';
+import { ASSISTANT_NAME, TRIGGER_PATTERN } from '../config.js';
 import { updateChatName } from '../db.js';
 import { readEnvFile } from '../env.js';
 import { logger } from '../logger.js';
-import {
-  ownerFollowsThread,
-  REPORT_OWNERS_MENTION,
-  SMASH_BUG_PROMPT,
-  USER_REPORT_FOLLOWUP_PROMPT,
-  USER_REPORT_PROMPT,
-  type UserReportKind,
-  userReportKind,
-} from '../user-reports.js';
 import { registerChannel, ChannelOpts } from './registry.js';
 import {
   Channel,
@@ -32,13 +19,6 @@ import {
 // Slack's chat.postMessage API limits text to ~4000 characters per call.
 // Messages exceeding this are split into sequential chunks.
 const MAX_MESSAGE_LENGTH = 4000;
-
-/** The auto-triage prompt of each kind of report (user-reports.ts). */
-const TRIAGE_PROMPTS: Record<UserReportKind, string> = {
-  new: USER_REPORT_PROMPT,
-  'follow-up': USER_REPORT_FOLLOWUP_PROMPT,
-  'smash-bug': SMASH_BUG_PROMPT,
-};
 
 /**
  * Extract human-readable text from Slack Block Kit blocks and attachments.
@@ -326,62 +306,6 @@ export class SlackChannel implements Channel {
         is_from_me: isBotMessage,
         is_bot_message: isBotMessage,
       });
-
-      // Auto-triage: a new bot report in the user-reports channel gets a
-      // synthetic trigger in its thread so the agent prepares an answer now.
-      // A user's follow-up, posted by the app as a reply in their report
-      // thread, is triaged in that same thread.
-      const reportKind = groups[baseJid]
-        ? userReportKind(
-            {
-              channel: msg.channel,
-              ts: msg.ts,
-              thread_ts: threadTs,
-              user: msg.user,
-              bot_id: msg.bot_id,
-              subtype,
-              text: msg.text,
-            },
-            USER_REPORTS_CHANNEL_ID,
-            this.botUserId,
-          )
-        : null;
-      if (reportKind) {
-        const reportTs = reportKind === 'follow-up' ? threadTs! : msg.ts;
-        const reportThreadJid = `${baseJid}:thread:${reportTs}`;
-        this.opts.onChatMetadata(
-          reportThreadJid,
-          timestamp,
-          undefined,
-          'slack',
-          true,
-        );
-        if (!groups[reportThreadJid]) {
-          groups[reportThreadJid] = {
-            ...groups[baseJid],
-            requiresTrigger: groups[baseJid].requiresTrigger ?? true,
-          };
-        }
-        // Typing indicator (👀) lands on the report (or follow-up) itself
-        this.lastMessageTs.set(reportThreadJid, msg.ts);
-        logger.info(
-          { jid: reportThreadJid, kind: reportKind },
-          'Auto-triaging user report',
-        );
-        if (reportKind === 'follow-up') {
-          void this.pingOwnersIfUnfollowed(reportThreadJid);
-        }
-        this.opts.onMessage(reportThreadJid, {
-          id: `${msg.ts}-autotriage`,
-          chat_jid: reportThreadJid,
-          sender: 'system',
-          sender_name: 'auto-triage',
-          content: `@${ASSISTANT_NAME} ${TRIAGE_PROMPTS[reportKind]}`,
-          timestamp: new Date(parseFloat(msg.ts) * 1000 + 1).toISOString(),
-          is_from_me: true,
-          is_bot_message: false,
-        });
-      }
     });
   }
 
@@ -641,29 +565,6 @@ export class SlackChannel implements Channel {
       logger.debug({ userId, err }, 'Failed to resolve Slack user name');
       return undefined;
     }
-  }
-
-  /**
-   * A bot reply in a thread notifies only the thread's followers: mention the
-   * report owners unless one of them already follows it. If the thread can't
-   * be read, ping them rather than risk a silent follow-up.
-   */
-  private async pingOwnersIfUnfollowed(jid: string): Promise<void> {
-    const { channelId, threadTs } = parseSlackJid(jid);
-    try {
-      const result = await this.app.client.conversations.replies({
-        channel: channelId,
-        ts: threadTs!,
-        limit: 1000,
-      });
-      if (ownerFollowsThread(result.messages ?? [])) return;
-    } catch (err) {
-      logger.warn({ jid, err }, 'Failed to read report thread, pinging owners');
-    }
-    await this.sendMessage(
-      jid,
-      `${REPORT_OWNERS_MENTION} 🔁 Relance de l'utilisateur dans ce fil.`,
-    );
   }
 
   /**
